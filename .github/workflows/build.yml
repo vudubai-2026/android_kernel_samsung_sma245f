@@ -325,7 +325,6 @@ jobs:
           path: |
             release/*.tar*
             release/*.img
-          archive: false
           if-no-files-found: error
           retention-days: 14
 
