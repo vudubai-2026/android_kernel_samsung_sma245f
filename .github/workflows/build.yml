@@ -33,7 +33,40 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      variants: ${{ steps.set-matrix.outputs.variants }}
+    steps:
+      - name: Select variants
+        id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+        run: |
+          case "$EVENT_NAME" in
+            push)
+              variants='["ksu"]'
+              ;;
+            schedule)
+              variants='["stock","ksu","ksun","ksunlkm","bakasu"]'
+              ;;
+            workflow_dispatch)
+              case "$INPUT_VARIANT" in
+                all) variants='["stock","ksu","ksun","ksunlkm","bakasu"]' ;;
+                stock|ksu|ksun|ksunlkm|bakasu) variants="[\"$INPUT_VARIANT\"]" ;;
+                *) echo "::error::Unknown variant '$INPUT_VARIANT'"; exit 1 ;;
+              esac
+              ;;
+            *)
+              echo "::error::Unsupported event '$EVENT_NAME'"
+              exit 1
+              ;;
+          esac
+          echo "variants=$variants" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 240
     concurrency:
@@ -42,18 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - variant: stock
-            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'stock')) }}
-          - variant: ksu
-            enabled: ${{ github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'ksu')) }}
-          - variant: ksun
-            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'ksun')) }}
-          - variant: ksunlkm
-            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'ksunlkm')) }}
-          - variant: bakasu
-            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'bakasu')) }}
-    if: ${{ matrix.enabled }}
+        variant: ${{ fromJSON(needs.prepare.outputs.variants) }}
 
     steps:
       - name: Checkout repository
