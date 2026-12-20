@@ -667,6 +667,11 @@ else
   fi
 fi
 
+if [ -n "${CC_ARG}" ]; then
+  CC="${CC_ARG}"
+  TOOL_ARGS+=("CC=${CC_ARG}")
+fi
+
 if [ -n "${LLVM_IAS}" ]; then
   TOOL_ARGS+=("LLVM_IAS=${LLVM_IAS}")
   # Reset $AS for the same reason that we reset $CC etc above.

@@ -8,7 +8,9 @@
 # See the top-level LICENSE file for details.
 
 import asyncio
+import html
 import os
+import re
 import sys
 import time
 import requests
@@ -33,6 +35,9 @@ COMMIT_MESSAGE = os.environ.get("COMMIT_MESSAGE")
 RUN_URL = os.environ.get("RUN_URL")
 TITLE = os.environ.get("TITLE")
 VERSION = os.environ.get("VERSION")
+KERNEL_NAME = os.environ.get("KERNEL_NAME")
+BUILD_DURATION = os.environ.get("BUILD_DURATION")
+BUILD_SPEED = os.environ.get("BUILD_SPEED")
 
 MSG_TEMPLATE = """
 **{title}**
@@ -147,6 +152,82 @@ def get_plain_text(limit):
     return "\n\n".join(p for p in (header, body, footer) if p)[:limit]
 
 
+def get_release_text(files, limit=4096):
+    """Build an HTML-formatted release summary that fits Telegram message limits."""
+    variant = (TITLE or "Kernel").removesuffix(" Build").strip()
+    details = KERNEL_NAME or ""
+    kernel_version = re.search(r"\b\d{4,}\b", details)
+    susfs_version = re.search(r"\bSUSFS\s+(v?[A-Za-z0-9._-]+)", details, re.IGNORECASE)
+    firmware = re.findall(r"\bA155FXXS[A-Z0-9]+\b", details)
+
+    lines = [f"<b>🚀 {html.escape(variant)} Kernel Build</b>", ""]
+    kernel_detail = html.escape(variant)
+    if kernel_version:
+        kernel_detail += f" <code>{html.escape(kernel_version.group(0))}</code>"
+    if susfs_version:
+        kernel_detail += f" | SUSFS <code>{html.escape(susfs_version.group(1))}</code>"
+    lines.append(f"• <b>Kernel:</b> {kernel_detail}")
+
+    if firmware:
+        base_detail = " / ".join(f"<code>{html.escape(item)}</code>" for item in dict.fromkeys(firmware))
+        lines.append(f"• <b>Base:</b> {base_detail} (<code>A15_GKI</code>)")
+    if VERSION:
+        lines.append(f"• <b>Version:</b> <code>{html.escape(VERSION)}</code>")
+    lines.extend(
+        f"• <b>File:</b> <code>{html.escape(os.path.basename(path))}</code>"
+        for path in files
+    )
+    if BUILD_DURATION:
+        speed = re.search(r"(\d+)\s+parallel jobs", BUILD_SPEED or "")
+        build_info = f"<code>{html.escape(BUILD_DURATION)}</code>"
+        if speed:
+            build_info += f" <i>({speed.group(1)} jobs, ccache enabled)</i>"
+        lines.append(f"• <b>Build Time:</b> {build_info}")
+
+    commit_lines = strip_gpg_signature(COMMIT_MESSAGE or "").splitlines()
+    commit_subject = next(
+        (line.strip() for line in commit_lines
+         if line.strip() and not line.startswith("Co-authored-by:")),
+        "",
+    )
+    coauthors = [
+        match.group(1).strip()
+        for line in commit_lines
+        if (match := re.match(r"Co-authored-by:\s*(.+)", line, re.IGNORECASE))
+    ]
+    if commit_subject:
+        subject = commit_subject[:240].rstrip()
+        if len(commit_subject) > 240:
+            subject += "…"
+        lines.append(f"• <b>Commit:</b> {html.escape(subject)}")
+
+    if COMMIT_URL or RUN_URL:
+        lines.extend(("", "<b>🔗 Links</b>"))
+        if COMMIT_URL:
+            lines.append(
+                f'• <a href="{html.escape(COMMIT_URL, quote=True)}">Download Release</a>'
+            )
+        if RUN_URL:
+            lines.append(f'• <a href="{html.escape(RUN_URL, quote=True)}">Build Log</a>')
+
+    credits = (
+        '🙏 Thanks to <a href="https://github.com/vudubai-2026">vudubai-2026</a>, '
+        '<a href="https://github.com/poqdavid">poqdavid</a>, and upstream contributors.'
+    )
+    lines.extend(("", credits))
+    for coauthor in coauthors[:3]:
+        lines.append(f"• <b>Co-authored-by:</b> <code>{html.escape(coauthor)}</code>")
+
+    text = "\n".join(lines)
+    if len(text) > limit:
+        # Keep links and build facts intact; trim only the potentially long commit subject.
+        overflow = len(text) - limit
+        if commit_subject and overflow < len(commit_subject):
+            shortened = commit_subject[:max(0, 240 - overflow - 1)].rstrip() + "…"
+            text = text.replace(html.escape(commit_subject[:240].rstrip()), html.escape(shortened), 1)
+    return text
+
+
 def check_environ():
     global CHAT_ID, MESSAGE_THREAD_ID, COMMIT_MESSAGE, RUN_URL, TITLE, VERSION
     if BOT_TOKEN is None:
@@ -215,7 +296,7 @@ async def send_via_telethon(files):
         auto_reconnect=True,
     ).start(bot_token=BOT_TOKEN) as bot:
         caption = [""] * len(files)
-        caption[-1] = get_caption()
+        caption[-1] = get_release_text(files, 1024)
 
         print("[+] Caption: ")
         print("---")
@@ -228,7 +309,7 @@ async def send_via_telethon(files):
             file=files,
             caption=caption,
             reply_to=MESSAGE_THREAD_ID,
-            parse_mode="markdown"
+            parse_mode="html"
         )
         print("[+] Done!")
 
@@ -238,23 +319,27 @@ def send_via_bot_api(files):
     print("[+] Using Telegram Bot API (BOT_TOKEN only method)")
     
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}"
-    caption = get_plain_text(1024)  # Bot API caption limit
 
     for file_path in files:
         if not os.path.exists(file_path):
-            print(f"[-] File not found: {file_path}")
-            continue
+            raise FileNotFoundError(f"File not found: {file_path}")
         
         file_size = os.path.getsize(file_path)
         file_name = os.path.basename(file_path)
         
         print(f"[+] Uploading: {file_name} ({file_size / (1024*1024):.2f} MB)")
+        if file_size > BOT_API_MAX_UPLOAD:
+            print("[-] File exceeds the Telegram Bot API upload limit; sending release details.")
+            send_link_via_bot_api(files)
+            print("::warning title=Telegram::File is too large for Bot API; sent release details and download link.")
+            return
         
         with open(file_path, 'rb') as f:
             files_dict = {'document': f}
             data = {
                 'chat_id': CHAT_ID,
-                'caption': caption,
+                'caption': get_release_text([file_path], 1024),
+                'parse_mode': 'HTML',
             }
 
             if MESSAGE_THREAD_ID is not None:
@@ -267,8 +352,14 @@ def send_via_bot_api(files):
                 timeout=300
             )
             
-            if response.status_code == 200:
+            result = response.json()
+            if response.ok and result.get("ok"):
                 print(f"[+] Successfully uploaded: {file_name}")
+            elif response.status_code == 413:
+                print("[-] Telegram rejected the upload size; sending release details.")
+                send_link_via_bot_api(files)
+                print("::warning title=Telegram::Telegram rejected the file size; sent release details and download link.")
+                return
             else:
                 print(f"[-] Failed to upload {file_name}: {response.text}")
                 exit(1)
@@ -276,14 +367,15 @@ def send_via_bot_api(files):
     print("[+] Done!")
 
 
-def send_link_via_bot_api():
+def send_link_via_bot_api(files):
     """Last resort: post the release text + link (no file) via the Bot API."""
     print("[+] Posting release link via Telegram Bot API (no file attached)")
 
     data = {
         'chat_id': CHAT_ID,
-        'text': get_plain_text(4096),  # Bot API message limit
+        'text': get_release_text(files, 4096),
         'disable_web_page_preview': True,
+        'parse_mode': 'HTML',
     }
     if MESSAGE_THREAD_ID is not None:
         data['message_thread_id'] = MESSAGE_THREAD_ID
@@ -293,7 +385,8 @@ def send_link_via_bot_api():
         data=data,
         timeout=60
     )
-    if response.status_code != 200:
+    result = response.json()
+    if not response.ok or not result.get("ok"):
         print(f"[-] Failed to post release link: {response.text}")
         exit(1)
     print("[+] Release link posted.")
@@ -318,7 +411,7 @@ def send_with_retries(files):
     if existing and all(os.path.getsize(f) <= BOT_API_MAX_UPLOAD for f in existing):
         send_via_bot_api(existing)
     else:
-        send_link_via_bot_api()
+        send_link_via_bot_api(existing)
         # Visible on the workflow run summary without failing the job:
         # the release is published and the channel got the link.
         print("::warning title=Telegram::File could not be uploaded via Telethon; "
