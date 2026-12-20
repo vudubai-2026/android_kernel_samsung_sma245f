@@ -248,12 +248,24 @@ jobs:
             echo "RELEASE_TAG=${VARIANT}-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
           fi
 
+      - name: Compress build output for Telegram
+        run: |
+          for file in release/*.tar; do
+            gzip -1 -c "$file" > "$file.gz"
+            COMPRESSED_SIZE=$(stat -c%s "$file.gz")
+            echo "Telegram package: $file.gz ($(numfmt --to=iec "$COMPRESSED_SIZE"))"
+            if (( COMPRESSED_SIZE >= 50 * 1024 * 1024 )); then
+              echo "::error::Compressed package is still too large for Telegram: $file.gz"
+              exit 1
+            fi
+          done
+
       - name: Upload build output as Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: |
-            release/*.tar
+            release/*.tar*
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -263,7 +275,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
-            release/*.tar
+            release/*.tar*
           name: ${{ env.RELEASE_NAME }}
           draft: false
           prerelease: false
@@ -299,7 +311,7 @@ jobs:
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0A'/$'\n'}"
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0D'/$'\r'}"
           export COMMIT_MESSAGE="$COMMIT_MESSAGE_DECODED"
-          python3 ./scripts/telegrambot.py release/*.tar
+          python3 ./scripts/telegrambot.py release/*.tar.gz
         shell: bash
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
