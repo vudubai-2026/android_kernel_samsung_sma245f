@@ -175,7 +175,7 @@ Follow the **[📋 Installation Instructions](#-installation-instructions)** abo
 
 The repo ships `.github/workflows/build.yml`, which can build `stock`, `ksu`, `ksun`, `ksunlkm` and `bakasu` on GitHub runners:
 
-1. Scheduled runs start approximately every five days and build all variants against the newest upstream branches/tags.
+1. Scheduled runs start approximately every five days. KernelSU, KernelSU-Next and BakaSU are fetched from their official upstream branches; SUSFS kernel patches are refreshed from its Android 12/5.10 branch before the build. If the SUSFS update fails, those builds stop instead of silently using the checked-in copy.
 2. **Actions → Run workflow** lets you choose all variants or one variant.
 3. Pushing a tag keeps the legacy tagged build behavior and builds `ksu`.
 4. It installs deps, runs `build.sh` + `scripts/repack`, uploads each `.tar` as a build artifact (kept for 14 days), and creates a GitHub Release.

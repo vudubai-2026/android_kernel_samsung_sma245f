@@ -24,7 +24,7 @@ fi
 KSU_LKM=0
 
 if [[ "$KSU_VARIANT" == "ksun" ]]; then
-    KERNELSU_SETUP_URL="https://raw.githubusercontent.com/poqdavid/KernelSU-Next/dev/kernel/setup.sh"
+    KERNELSU_SETUP_URL="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh"
     KERNELSU_SETUP_BRANCH="dev"
     BASE_KSU_VERSION=30000
     KSU_DIR="KernelSU-Next"
@@ -48,7 +48,7 @@ if [[ "$KSU_VARIANT" == "ksun" ]]; then
     SUSFS_BUILTIN=0
     KSU_LKM=1
     elif [[ "$KSU_VARIANT" == "ksu" ]]; then
-    KERNELSU_SETUP_URL="https://raw.githubusercontent.com/poqdavid/KernelSU/main/kernel/setup.sh"
+    KERNELSU_SETUP_URL="https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh"
     KERNELSU_SETUP_BRANCH="main"
     BASE_KSU_VERSION=20000
     KSU_DIR="KernelSU"
@@ -57,7 +57,7 @@ if [[ "$KSU_VARIANT" == "ksun" ]]; then
     SUSFS_KSU_INTERNAL_PATCH_DESC="upstream SUSFS patch (10_enable_susfs_for_ksu.patch)"
     SUSFS_BUILTIN=0
     elif [[ "$KSU_VARIANT" == "bakasu" ]]; then
-    KERNELSU_SETUP_URL="https://raw.githubusercontent.com/poqdavid/BakaSU/main/kernel/setup.sh"
+    KERNELSU_SETUP_URL="https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh"
     KERNELSU_SETUP_BRANCH="main"
     # ReSukiSU's own setup.sh always clones into ./KernelSU (same name --ksu uses).
     # That's fine: the variants are mutually exclusive and the clean step wipes

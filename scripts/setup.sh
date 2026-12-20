@@ -6,7 +6,7 @@
 #
 # What it does, from the kernel source root (the dir holding drivers/ or
 # common/drivers/):
-#   1. clones the fork into ./<dir> (or updates an existing clone)
+#   1. clones the selected project into ./<dir> (or updates an existing clone)
 #   2. checks out the requested branch / tag / commit
 #   3. symlinks drivers/kernelsu -> <dir>/kernel
 #   4. hooks drivers/Makefile and drivers/Kconfig (only once; safe to re-run)
@@ -36,9 +36,8 @@
 #     inside the old clone
 #   - Kconfig hook goes before the *last* endmenu only; cleanup removes only
 #     the exact lines this script adds
-#   - repo URLs live here, not in the forks, so "Sync fork" on GitHub can't
-#     silently switch builds back to upstream; release tags are still pulled
-#     from upstream so `git describe` (used in the version strings) is right
+#   - the presets use official upstream repositories; --repo can still select
+#     a fork, and release tags are fetched from upstream for accurate versions
 
 # Needs bash; re-exec if started with sh/dash.
 if [ -z "${BASH_VERSION:-}" ]; then
@@ -53,9 +52,8 @@ set -euo pipefail
 # variant -> repo / upstream / default ref / clone dir
 # (dir names must match build.sh, scripts/repack and the clean step in build.sh)
 #
-# P_UPSTREAM is only used for tags: GitHub's "Sync fork" never copies tags, so
-# a synced fork's `git describe` is stale, and BakaSU (version name) and
-# KernelSU-Next (KSU_VERSION_TAG) bake that tag into the kernel.
+# P_UPSTREAM supplies release tags when --repo points at a fork that does not
+# mirror upstream tags.
 #
 # P_NOREF is what happens when no ref is given, same as the original scripts:
 # "tag" = newest tag on P_REF (KernelSU, KernelSU-Next), "branch" = P_REF (BakaSU).
@@ -66,7 +64,7 @@ apply_preset() {
     case "$1" in
         ksu|kernelsu)
             P_LABEL="KernelSU"
-            P_REPO="https://github.com/poqdavid/KernelSU"
+            P_REPO="https://github.com/tiann/KernelSU"
             P_UPSTREAM="https://github.com/tiann/KernelSU"
             P_REF="main"
             P_REF_FROM_REMOTE=0
@@ -76,7 +74,7 @@ apply_preset() {
         ;;
         ksun|ksu-next|kernelsu-next|kernelsunext)
             P_LABEL="KernelSU-Next"
-            P_REPO="https://github.com/poqdavid/KernelSU-Next"
+            P_REPO="https://github.com/KernelSU-Next/KernelSU-Next"
             P_UPSTREAM="https://github.com/KernelSU-Next/KernelSU-Next"
             P_REF="dev"
             P_REF_FROM_REMOTE=1
@@ -86,7 +84,7 @@ apply_preset() {
         ;;
         bakasu)
             P_LABEL="BakaSU"
-            P_REPO="https://github.com/poqdavid/BakaSU"
+            P_REPO="https://github.com/Baka-SU/BakaSU"
             P_UPSTREAM="https://github.com/Baka-SU/BakaSU"
             P_REF="main"
             P_REF_FROM_REMOTE=0
@@ -121,12 +119,12 @@ usage() {
     cat <<'EOF'
 Usage: setup.sh [options] [<variant>] [<ref>]
 
-Sets up a KernelSU fork in the kernel tree (run from the kernel source root).
+Sets up KernelSU or a compatible fork in the kernel tree (run from the kernel source root).
 
   <variant>              ksu | ksun | bakasu                  (default: ksu)
-                           ksu    -> poqdavid/KernelSU       main -> ./KernelSU
-                           ksun   -> poqdavid/KernelSU-Next  dev  -> ./KernelSU-Next
-                           bakasu -> poqdavid/BakaSU         main -> ./KernelSU
+                           ksu    -> tiann/KernelSU                   main -> ./KernelSU
+                           ksun   -> KernelSU-Next/KernelSU-Next     dev  -> ./KernelSU-Next
+                           bakasu -> Baka-SU/BakaSU                   main -> ./KernelSU
   <ref>                  branch, tag or commit. Without one, same as the
                          original scripts: newest tag on main/dev for ksu and
                          ksun, the main branch for bakasu
@@ -138,7 +136,7 @@ Options:
                          (already the default for ksu / ksun)
       --repo URL         use another git URL for the variant
       --upstream URL     where to fetch release tags from (default: the
-                         fork's upstream project)
+                         selected project's upstream)
       --no-upstream-tags only use the tags that exist in --repo
       --dir NAME         clone into ./NAME instead of the preset dir
   -k, --kernel-dir DIR   kernel source root (default: current directory)

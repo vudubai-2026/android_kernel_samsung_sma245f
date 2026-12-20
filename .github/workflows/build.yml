@@ -136,6 +136,22 @@ jobs:
           sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm make python3 rsync unzip wget zip zstd
           pip3 install telethon
 
+      - name: Fetch latest compatible SUSFS patches
+        if: ${{ matrix.variant == 'ksu' || matrix.variant == 'ksun' || matrix.variant == 'bakasu' }}
+        env:
+          SUSFS_REPOSITORY: https://gitlab.com/simonpunk/susfs4ksu.git
+          SUSFS_REF: gki-android12-5.10
+        run: |
+          SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
+          git clone --quiet --depth 1 --single-branch --branch "$SUSFS_REF" "$SUSFS_REPOSITORY" "$SUSFS_DIR"
+          SUSFS_PATCH_DIR="$SUSFS_DIR/kernel_patches"
+          test -f "$SUSFS_PATCH_DIR/50_add_susfs_in_gki-android12-5.10.patch"
+          test -f "$SUSFS_PATCH_DIR/fs/susfs.c"
+          test -f "$SUSFS_PATCH_DIR/include/linux/susfs.h"
+          test -f "$SUSFS_PATCH_DIR/KernelSU/10_enable_susfs_for_ksu.patch"
+          rsync -a --delete --checksum "$SUSFS_PATCH_DIR/" patches/susfs4ksu/kernel_patches/
+          echo "Using SUSFS ref $SUSFS_REF at $(git -C "$SUSFS_DIR" rev-parse --short=12 HEAD)"
+
       - name: Show runner CPU count
         run: |
           echo "nproc: $(nproc)"
