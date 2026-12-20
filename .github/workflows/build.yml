@@ -6,79 +6,26 @@ name: Build and Release Kernel Image
 #   ksun   -> ksun
 #   ksunlkm -> ksunlkm (stock optimized kernel + KernelSU Next as an LKM)
 
+env:
+  VARIANT: stock
+
 on:
   push:
     tags:
       - "**"
   workflow_dispatch:
-    inputs:
-      variant:
-        description: "KernelSU variant to build"
-        required: true
-        default: all
-        type: choice
-        options:
-          - all
-          - stock
-          - ksu
-          - ksun
-          - ksunlkm
-          - bakasu
-  schedule:
-    # Runs approximately every five days. GitHub cron cannot express an exact
-    # 120-hour interval, so this is the fixed-day approximation.
-    - cron: "0 0 */5 * *"
 
 permissions:
   contents: write
 
-jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    outputs:
-      variants: ${{ steps.set-matrix.outputs.variants }}
-    steps:
-      - name: Select variants
-        id: set-matrix
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VARIANT: ${{ inputs.variant }}
-        run: |
-          case "$EVENT_NAME" in
-            push)
-              variants='["ksu"]'
-              ;;
-            schedule)
-              variants='["stock","ksu","ksun","ksunlkm","bakasu"]'
-              ;;
-            workflow_dispatch)
-              case "$INPUT_VARIANT" in
-                all) variants='["stock","ksu","ksun","ksunlkm","bakasu"]' ;;
-                stock|ksu|ksun|ksunlkm|bakasu) variants="[\"$INPUT_VARIANT\"]" ;;
-                *) echo "::error::Unknown variant '$INPUT_VARIANT'"; exit 1 ;;
-              esac
-              ;;
-            *)
-              echo "::error::Unsupported event '$EVENT_NAME'"
-              exit 1
-              ;;
-          esac
-          echo "variants=$variants" >> "$GITHUB_OUTPUT"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref_name }}
+  cancel-in-progress: true
 
+jobs:
   build:
-    name: Build / ${{ matrix.variant }}
-    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 240
-    env:
-      VARIANT: ${{ matrix.variant }}
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref_name }}-${{ matrix.variant }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: ${{ fromJSON(needs.prepare.outputs.variants) }}
 
     steps:
       - name: Checkout repository
@@ -133,45 +80,9 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          DEPENDENCY_LOG="$RUNNER_TEMP/dependencies.log"
-          if ! sudo apt-get update > "$DEPENDENCY_LOG" 2>&1 ||
-             ! sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm lz4 make python3 python3-requests rsync unzip wget zip zstd >> "$DEPENDENCY_LOG" 2>&1; then
-            echo "::error::Dependency installation failed. Last log lines:"
-            tail -n 80 "$DEPENDENCY_LOG"
-            exit 1
-          fi
-          echo "Build dependencies installed."
-
-      - name: Install optional Telegram upload dependency
-        env:
-          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-        run: |
-          if [[ -n "$TELEGRAM_API_ID" && -n "$TELEGRAM_API_HASH" ]]; then
-            if ! python3 -m pip install --break-system-packages telethon > "$RUNNER_TEMP/telethon-install.log" 2>&1; then
-              echo "::error::Telethon installation failed."
-              tail -n 60 "$RUNNER_TEMP/telethon-install.log"
-              exit 1
-            fi
-          else
-            echo "Telethon credentials not configured; large files will be announced with release links."
-          fi
-
-      - name: Fetch latest compatible SUSFS patches
-        if: ${{ matrix.variant == 'ksu' || matrix.variant == 'ksun' || matrix.variant == 'bakasu' }}
-        env:
-          SUSFS_REPOSITORY: https://gitlab.com/simonpunk/susfs4ksu.git
-          SUSFS_REF: gki-android12-5.10
-        run: |
-          SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
-          git clone --quiet --depth 1 --single-branch --branch "$SUSFS_REF" "$SUSFS_REPOSITORY" "$SUSFS_DIR"
-          SUSFS_PATCH_DIR="$SUSFS_DIR/kernel_patches"
-          test -f "$SUSFS_PATCH_DIR/50_add_susfs_in_gki-android12-5.10.patch"
-          test -f "$SUSFS_PATCH_DIR/fs/susfs.c"
-          test -f "$SUSFS_PATCH_DIR/include/linux/susfs.h"
-          test -f "$SUSFS_PATCH_DIR/KernelSU/10_enable_susfs_for_ksu.patch"
-          rsync -a --delete --checksum "$SUSFS_PATCH_DIR/" patches/susfs4ksu/kernel_patches/
-          echo "Using SUSFS ref $SUSFS_REF at $(git -C "$SUSFS_DIR" rev-parse --short=12 HEAD)"
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm make python3 rsync unzip wget zip zstd
+          pip3 install telethon
 
       - name: Show runner CPU count
         run: |
@@ -183,15 +94,6 @@ jobs:
         run: |
           chmod +x ./build.sh
           chmod +x ./scripts/repack
-
-      - name: Restore compiler cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ${{ runner.os }}-ccache-${{ matrix.variant }}-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-ccache-${{ matrix.variant }}-${{ github.ref_name }}-
-            ${{ runner.os }}-ccache-${{ matrix.variant }}-
 
       - name: Build kernel
         env:
@@ -206,72 +108,16 @@ jobs:
           HOSTLD: ld.lld
           AR: llvm-ar
           NM: llvm-nm
-          CC: ccache clang
-          ADDITIONAL_HOST_TOOLS: ccache
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-          CCACHE_BASEDIR: ${{ github.workspace }}
-          CCACHE_COMPILERCHECK: content
-          CCACHE_COMPRESS: "true"
         run: |
           JOBS=$(nproc)
-          ccache --max-size=2G
-          BUILD_LOG="$RUNNER_TEMP/kernel-build.log"
-          echo "Starting $RELEASE_TITLE with $JOBS parallel workers."
-          BUILD_START_EPOCH=$(date +%s)
-          MAKEFLAGS="-j$JOBS" ./build.sh $BUILD_FLAG "-j $JOBS" > "$BUILD_LOG" 2>&1 &
-          BUILD_PID=$!
-          while kill -0 "$BUILD_PID" 2>/dev/null; do
-            PROCESS_STATE=$(ps -o stat= -p "$BUILD_PID" 2>/dev/null || true)
-            [[ "$PROCESS_STATE" == Z* ]] && break
-            ELAPSED=$(( $(date +%s) - BUILD_START_EPOCH ))
-            printf 'Build status: %s compiling; elapsed %02d:%02d.\n' \
-              "$VARIANT" "$((ELAPSED / 60))" "$((ELAPSED % 60))"
-            sleep 60
-          done
-          set +e
-          wait "$BUILD_PID"
-          BUILD_RESULT=$?
-          set -e
-          BUILD_END_EPOCH=$(date +%s)
-          BUILD_ELAPSED=$((BUILD_END_EPOCH - BUILD_START_EPOCH))
-          BUILD_HOURS=$((BUILD_ELAPSED / 3600))
-          BUILD_MINUTES=$(((BUILD_ELAPSED % 3600) / 60))
-          BUILD_SECONDS=$((BUILD_ELAPSED % 60))
-          printf -v BUILD_DURATION "%02d:%02d:%02d" "$BUILD_HOURS" "$BUILD_MINUTES" "$BUILD_SECONDS"
-          if (( BUILD_RESULT != 0 )); then
-            echo "::error::Kernel build failed for $VARIANT (exit $BUILD_RESULT)."
-            echo "::group::Build error details"
-            grep -iE '(^|[^[:alpha:]])(error|fatal|undefined reference|no rule to make target)([^[:alpha:]]|$)' "$BUILD_LOG" | tail -n 40 || true
-            echo "--- Last 80 build log lines ---"
-            tail -n 80 "$BUILD_LOG"
-            echo "::endgroup::"
-            exit "$BUILD_RESULT"
-          fi
-          echo "BUILD_DURATION=$BUILD_DURATION" >> "$GITHUB_ENV"
-          echo "BUILD_SPEED=$JOBS parallel jobs; ccache enabled" >> "$GITHUB_ENV"
-          echo "Kernel build succeeded in $BUILD_DURATION ($JOBS parallel workers)."
-          {
-            echo "## $RELEASE_TITLE"
-            echo "- Status: succeeded"
-            echo "- Build time: $BUILD_DURATION"
-            echo "- Parallel workers: $JOBS"
-          } >> "$GITHUB_STEP_SUMMARY"
-          ccache --show-stats > "$RUNNER_TEMP/ccache-stats.txt"
+          echo "Using $JOBS parallel jobs for $RELEASE_TITLE"
+          MAKEFLAGS="-j$JOBS" ./build.sh $BUILD_FLAG "-j $JOBS"
 
       - name: Build Image
         env:
           OUT_DIR: ${{ github.workspace }}/out
         run: |
-          REPACK_LOG="$RUNNER_TEMP/repack.log"
-          if ! ./scripts/repack $REPACK_FLAG > "$REPACK_LOG" 2>&1; then
-            echo "::error::Image repack failed for $VARIANT."
-            echo "::group::Repack error details"
-            tail -n 80 "$REPACK_LOG"
-            echo "::endgroup::"
-            exit 1
-          fi
-          echo "Boot image repack succeeded."
-          echo "- Image repack: succeeded" >> "$GITHUB_STEP_SUMMARY"
+          ./scripts/repack $REPACK_FLAG
 
       - name: Compute release title
         run: |
@@ -285,75 +131,36 @@ jobs:
             echo "RELEASE_NAME=$LEGACY_LABEL $REL_KERNEL SUSFS $REL_SUSFS A155FXXS7CYG1 A155FXXS7CYG4" >> "$GITHUB_ENV"
           fi
 
-      - name: Set release tag
-        run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
-          elif [[ "${{ matrix.variant }}" == "ksunlkm" ]]; then
-            SHORT_SHA=${GITHUB_SHA::7}
-            echo "RELEASE_TAG=ksunlkm-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
-          else
-            SHORT_SHA=${GITHUB_SHA::7}
-            echo "RELEASE_TAG=${VARIANT}-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
-          fi
-
-      - name: Extract boot image for direct download
-        run: |
-          for file in release/*.tar; do
-            image="${file%.tar}.img"
-            tar -xOf "$file" boot.img > "$image"
-            test -s "$image"
-            echo "Created direct flash image: $image"
-          done
-
-      - name: Compress build output for Telegram
-        run: |
-          for file in release/*.tar; do
-            gzip -1 -c "$file" > "$file.gz"
-            COMPRESSED_SIZE=$(stat -c%s "$file.gz")
-            echo "Telegram package: $file.gz ($(numfmt --to=iec "$COMPRESSED_SIZE"))"
-            if (( COMPRESSED_SIZE >= 50 * 1024 * 1024 )); then
-              echo "::error::Compressed package is still too large for Telegram: $file.gz"
-              exit 1
-            fi
-          done
-
       - name: Upload build output as Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: |
-            release/*.tar*
-            release/*.img
+            release/*.tar
+          archive: false
           if-no-files-found: error
           retention-days: 14
 
       - name: Create GitHub Release and Upload Assets
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
           files: |
-            release/*.tar*
-            release/*.img
+            release/*.tar
           name: ${{ env.RELEASE_NAME }}
-          body: |
-            Direct flash image: `.img`
-            Odin package: `.tar`
-            Telegram-friendly compressed package: `.tar.gz`
           draft: false
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Get commit annotation/message
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         id: commit_message
         run: |
-          COMMIT_MESSAGE=""
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            TAG_NAME=${GITHUB_REF#refs/tags/}
-            COMMIT_MESSAGE=$(git for-each-ref --format='%(contents)' refs/tags/"$TAG_NAME" 2>/dev/null || true)
-          fi
-          # If empty, fallback to the commit message of HEAD.
+          TAG_NAME=${GITHUB_REF#refs/tags/}
+          # Try to read annotated tag contents (works for annotated tags)
+          COMMIT_MESSAGE=$(git for-each-ref --format='%(contents)' refs/tags/"$TAG_NAME" 2>/dev/null || true)
+          # If empty, fallback to the commit message of HEAD (covers lightweight tags)
           if [ -z "$COMMIT_MESSAGE" ]; then
             COMMIT_MESSAGE=$(git log -1 --pretty=%B)
           fi
@@ -364,17 +171,14 @@ jobs:
           echo "message=$COMMIT_MESSAGE" >> "$GITHUB_OUTPUT"
 
       - name: Send to Telegram
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         run: |
-          if [[ -z "$BOT_TOKEN" || -z "$CHAT_ID" ]]; then
-            echo "Telegram secrets are not configured; skipping notification."
-            exit 0
-          fi
           # Decode the escaped message from GITHUB_OUTPUT before passing to Python
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE//'%25'/'%'}"
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0A'/$'\n'}"
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0D'/$'\r'}"
           export COMMIT_MESSAGE="$COMMIT_MESSAGE_DECODED"
-          python3 ./scripts/telegrambot.py release/*.tar.gz
+          python3 ./scripts/telegrambot.py release/*.tar
         shell: bash
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -382,42 +186,8 @@ jobs:
           MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
           API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.RELEASE_TAG }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
           COMMIT_MESSAGE: ${{ steps.commit_message.outputs.message }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TITLE: ${{ env.RELEASE_TITLE }} Build
-          KERNEL_NAME: ${{ env.RELEASE_NAME }}
-          BUILD_DURATION: ${{ env.BUILD_DURATION }}
-          BUILD_SPEED: ${{ env.BUILD_SPEED }}
-          VERSION: ${{ env.RELEASE_TAG }}
-
-      - name: Upload failure details
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.ARTIFACT_NAME }}-failure-logs
-          path: ${{ runner.temp }}/*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  telegram-status:
-    name: Telegram / build status commands
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 240
-    continue-on-error: true
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - name: Checkout status command handler
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-      - name: Listen for /status
-        env:
-          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash ./scripts/telegram_status.sh
+          VERSION: ${{ github.ref_name }}
