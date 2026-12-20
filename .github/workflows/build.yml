@@ -66,6 +66,7 @@ jobs:
           echo "variants=$variants" >> "$GITHUB_OUTPUT"
 
   build:
+    name: Build / ${{ matrix.variant }}
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -132,8 +133,14 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm make python3 python3-requests rsync unzip wget zip zstd
+          DEPENDENCY_LOG="$RUNNER_TEMP/dependencies.log"
+          if ! sudo apt-get update > "$DEPENDENCY_LOG" 2>&1 ||
+             ! sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm lz4 make python3 python3-requests rsync unzip wget zip zstd >> "$DEPENDENCY_LOG" 2>&1; then
+            echo "::error::Dependency installation failed. Last log lines:"
+            tail -n 80 "$DEPENDENCY_LOG"
+            exit 1
+          fi
+          echo "Build dependencies installed."
 
       - name: Install optional Telegram upload dependency
         env:
@@ -141,7 +148,11 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: |
           if [[ -n "$TELEGRAM_API_ID" && -n "$TELEGRAM_API_HASH" ]]; then
-            pip3 install telethon
+            if ! python3 -m pip install --break-system-packages telethon > "$RUNNER_TEMP/telethon-install.log" 2>&1; then
+              echo "::error::Telethon installation failed."
+              tail -n 60 "$RUNNER_TEMP/telethon-install.log"
+              exit 1
+            fi
           else
             echo "Telethon credentials not configured; large files will be announced with release links."
           fi
@@ -204,25 +215,63 @@ jobs:
         run: |
           JOBS=$(nproc)
           ccache --max-size=2G
-          echo "Using $JOBS parallel jobs for $RELEASE_TITLE"
+          BUILD_LOG="$RUNNER_TEMP/kernel-build.log"
+          echo "Starting $RELEASE_TITLE with $JOBS parallel workers."
           BUILD_START_EPOCH=$(date +%s)
-          MAKEFLAGS="-j$JOBS" ./build.sh $BUILD_FLAG "-j $JOBS"
+          MAKEFLAGS="-j$JOBS" ./build.sh $BUILD_FLAG "-j $JOBS" > "$BUILD_LOG" 2>&1 &
+          BUILD_PID=$!
+          while kill -0 "$BUILD_PID" 2>/dev/null; do
+            PROCESS_STATE=$(ps -o stat= -p "$BUILD_PID" 2>/dev/null || true)
+            [[ "$PROCESS_STATE" == Z* ]] && break
+            ELAPSED=$(( $(date +%s) - BUILD_START_EPOCH ))
+            printf 'Build status: %s compiling; elapsed %02d:%02d.\n' \
+              "$VARIANT" "$((ELAPSED / 60))" "$((ELAPSED % 60))"
+            sleep 60
+          done
+          set +e
+          wait "$BUILD_PID"
+          BUILD_RESULT=$?
+          set -e
           BUILD_END_EPOCH=$(date +%s)
           BUILD_ELAPSED=$((BUILD_END_EPOCH - BUILD_START_EPOCH))
           BUILD_HOURS=$((BUILD_ELAPSED / 3600))
           BUILD_MINUTES=$(((BUILD_ELAPSED % 3600) / 60))
           BUILD_SECONDS=$((BUILD_ELAPSED % 60))
           printf -v BUILD_DURATION "%02d:%02d:%02d" "$BUILD_HOURS" "$BUILD_MINUTES" "$BUILD_SECONDS"
+          if (( BUILD_RESULT != 0 )); then
+            echo "::error::Kernel build failed for $VARIANT (exit $BUILD_RESULT)."
+            echo "::group::Build error details"
+            grep -iE '(^|[^[:alpha:]])(error|fatal|undefined reference|no rule to make target)([^[:alpha:]]|$)' "$BUILD_LOG" | tail -n 40 || true
+            echo "--- Last 80 build log lines ---"
+            tail -n 80 "$BUILD_LOG"
+            echo "::endgroup::"
+            exit "$BUILD_RESULT"
+          fi
           echo "BUILD_DURATION=$BUILD_DURATION" >> "$GITHUB_ENV"
           echo "BUILD_SPEED=$JOBS parallel jobs; ccache enabled" >> "$GITHUB_ENV"
-          echo "Build duration: $BUILD_DURATION; parallel jobs: $JOBS"
-          ccache --show-stats
+          echo "Kernel build succeeded in $BUILD_DURATION ($JOBS parallel workers)."
+          {
+            echo "## $RELEASE_TITLE"
+            echo "- Status: succeeded"
+            echo "- Build time: $BUILD_DURATION"
+            echo "- Parallel workers: $JOBS"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ccache --show-stats > "$RUNNER_TEMP/ccache-stats.txt"
 
       - name: Build Image
         env:
           OUT_DIR: ${{ github.workspace }}/out
         run: |
-          ./scripts/repack $REPACK_FLAG
+          REPACK_LOG="$RUNNER_TEMP/repack.log"
+          if ! ./scripts/repack $REPACK_FLAG > "$REPACK_LOG" 2>&1; then
+            echo "::error::Image repack failed for $VARIANT."
+            echo "::group::Repack error details"
+            tail -n 80 "$REPACK_LOG"
+            echo "::endgroup::"
+            exit 1
+          fi
+          echo "Boot image repack succeeded."
+          echo "- Image repack: succeeded" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compute release title
         run: |
@@ -248,6 +297,15 @@ jobs:
             echo "RELEASE_TAG=${VARIANT}-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
           fi
 
+      - name: Extract boot image for direct download
+        run: |
+          for file in release/*.tar; do
+            image="${file%.tar}.img"
+            tar -xOf "$file" boot.img > "$image"
+            test -s "$image"
+            echo "Created direct flash image: $image"
+          done
+
       - name: Compress build output for Telegram
         run: |
           for file in release/*.tar; do
@@ -266,6 +324,7 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: |
             release/*.tar*
+            release/*.img
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -276,7 +335,12 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
             release/*.tar*
+            release/*.img
           name: ${{ env.RELEASE_NAME }}
+          body: |
+            Direct flash image: `.img`
+            Odin package: `.tar`
+            Telegram-friendly compressed package: `.tar.gz`
           draft: false
           prerelease: false
         env:
@@ -327,3 +391,34 @@ jobs:
           BUILD_DURATION: ${{ env.BUILD_DURATION }}
           BUILD_SPEED: ${{ env.BUILD_SPEED }}
           VERSION: ${{ env.RELEASE_TAG }}
+
+      - name: Upload failure details
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-failure-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  telegram-status:
+    name: Telegram / build status commands
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout status command handler
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Listen for /status
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash ./scripts/telegram_status.sh
