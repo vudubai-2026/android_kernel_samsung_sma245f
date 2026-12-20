@@ -203,6 +203,9 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          elif [[ "${{ matrix.variant }}" == "ksunlkm" ]]; then
+            SHORT_SHA=${GITHUB_SHA::7}
+            echo "RELEASE_TAG=ksunlkm-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
           else
             SHORT_SHA=${GITHUB_SHA::7}
             echo "RELEASE_TAG=${VARIANT}-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
