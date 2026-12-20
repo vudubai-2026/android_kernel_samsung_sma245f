@@ -8,7 +8,9 @@
 # See the top-level LICENSE file for details.
 
 import asyncio
+import html
 import os
+import re
 import sys
 import time
 import requests
@@ -151,30 +153,78 @@ def get_plain_text(limit):
 
 
 def get_release_text(files, limit=4096):
-    """Build a compact Telegram summary with links instead of requiring a large upload."""
-    lines = []
-    kernel_name = KERNEL_NAME or TITLE
-    if kernel_name:
-        lines.append(f"Kernel: {kernel_name}")
+    """Build an HTML-formatted release summary that fits Telegram message limits."""
+    variant = (TITLE or "Kernel").removesuffix(" Build").strip()
+    details = KERNEL_NAME or ""
+    kernel_version = re.search(r"\b\d{4,}\b", details)
+    susfs_version = re.search(r"\bSUSFS\s+(v?[A-Za-z0-9._-]+)", details, re.IGNORECASE)
+    firmware = re.findall(r"\bA155FXXS[A-Z0-9]+\b", details)
+
+    lines = [f"<b>🚀 {html.escape(variant)} Kernel Build</b>", ""]
+    kernel_detail = html.escape(variant)
+    if kernel_version:
+        kernel_detail += f" <code>{html.escape(kernel_version.group(0))}</code>"
+    if susfs_version:
+        kernel_detail += f" | SUSFS <code>{html.escape(susfs_version.group(1))}</code>"
+    lines.append(f"• <b>Kernel:</b> {kernel_detail}")
+
+    if firmware:
+        base_detail = " / ".join(f"<code>{html.escape(item)}</code>" for item in dict.fromkeys(firmware))
+        lines.append(f"• <b>Base:</b> {base_detail} (<code>A15_GKI</code>)")
     if VERSION:
-        lines.append(f"Version: {VERSION}")
-    lines.extend(f"File: {os.path.basename(path)}" for path in files)
+        lines.append(f"• <b>Version:</b> <code>{html.escape(VERSION)}</code>")
+    lines.extend(
+        f"• <b>File:</b> <code>{html.escape(os.path.basename(path))}</code>"
+        for path in files
+    )
     if BUILD_DURATION:
-        lines.append(f"Build time: {BUILD_DURATION}")
-    if BUILD_SPEED:
-        lines.append(f"Build speed: {BUILD_SPEED}")
-    if COMMIT_URL:
-        lines.append(f"Download: {COMMIT_URL}")
-    if RUN_URL:
-        lines.append(f"Build log: {RUN_URL}")
+        speed = re.search(r"(\d+)\s+parallel jobs", BUILD_SPEED or "")
+        build_info = f"<code>{html.escape(BUILD_DURATION)}</code>"
+        if speed:
+            build_info += f" <i>({speed.group(1)} jobs, ccache enabled)</i>"
+        lines.append(f"• <b>Build Time:</b> {build_info}")
+
+    commit_lines = strip_gpg_signature(COMMIT_MESSAGE or "").splitlines()
+    commit_subject = next(
+        (line.strip() for line in commit_lines
+         if line.strip() and not line.startswith("Co-authored-by:")),
+        "",
+    )
+    coauthors = [
+        match.group(1).strip()
+        for line in commit_lines
+        if (match := re.match(r"Co-authored-by:\s*(.+)", line, re.IGNORECASE))
+    ]
+    if commit_subject:
+        subject = commit_subject[:240].rstrip()
+        if len(commit_subject) > 240:
+            subject += "…"
+        lines.append(f"• <b>Commit:</b> {html.escape(subject)}")
+
+    if COMMIT_URL or RUN_URL:
+        lines.extend(("", "<b>🔗 Links</b>"))
+        if COMMIT_URL:
+            lines.append(
+                f'• <a href="{html.escape(COMMIT_URL, quote=True)}">Download Release</a>'
+            )
+        if RUN_URL:
+            lines.append(f'• <a href="{html.escape(RUN_URL, quote=True)}">Build Log</a>')
+
+    credits = (
+        '🙏 Thanks to <a href="https://github.com/vudubai-2026">vudubai-2026</a>, '
+        '<a href="https://github.com/poqdavid">poqdavid</a>, and upstream contributors.'
+    )
+    lines.extend(("", credits))
+    for coauthor in coauthors[:3]:
+        lines.append(f"• <b>Co-authored-by:</b> <code>{html.escape(coauthor)}</code>")
 
     text = "\n".join(lines)
-    commit_message = strip_gpg_signature(COMMIT_MESSAGE or "")
-    available = limit - len(text) - len("\nCommit: ")
-    if commit_message and available > 0:
-        if len(commit_message) > available:
-            commit_message = commit_message[:max(0, available - 3)].rstrip() + "..."
-        text += f"\nCommit: {commit_message}"
+    if len(text) > limit:
+        # Keep links and build facts intact; trim only the potentially long commit subject.
+        overflow = len(text) - limit
+        if commit_subject and overflow < len(commit_subject):
+            shortened = commit_subject[:max(0, 240 - overflow - 1)].rstrip() + "…"
+            text = text.replace(html.escape(commit_subject[:240].rstrip()), html.escape(shortened), 1)
     return text
 
 
@@ -259,7 +309,7 @@ async def send_via_telethon(files):
             file=files,
             caption=caption,
             reply_to=MESSAGE_THREAD_ID,
-            parse_mode=None
+            parse_mode="html"
         )
         print("[+] Done!")
 
@@ -289,6 +339,7 @@ def send_via_bot_api(files):
             data = {
                 'chat_id': CHAT_ID,
                 'caption': get_release_text([file_path], 1024),
+                'parse_mode': 'HTML',
             }
 
             if MESSAGE_THREAD_ID is not None:
@@ -324,6 +375,7 @@ def send_link_via_bot_api(files):
         'chat_id': CHAT_ID,
         'text': get_release_text(files, 4096),
         'disable_web_page_preview': True,
+        'parse_mode': 'HTML',
     }
     if MESSAGE_THREAD_ID is not None:
         data['message_thread_id'] = MESSAGE_THREAD_ID
@@ -333,7 +385,8 @@ def send_link_via_bot_api(files):
         data=data,
         timeout=60
     )
-    if response.status_code != 200:
+    result = response.json()
+    if not response.ok or not result.get("ok"):
         print(f"[-] Failed to post release link: {response.text}")
         exit(1)
     print("[+] Release link posted.")

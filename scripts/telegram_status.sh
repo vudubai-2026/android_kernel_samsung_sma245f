@@ -43,46 +43,115 @@ send_message() {
     if [[ -n "${MESSAGE_THREAD_ID:-}" ]]; then
         args+=(-d "message_thread_id=$MESSAGE_THREAD_ID")
     fi
-    telegram_request sendMessage "${args[@]}" >/dev/null
+    args+=(-d "parse_mode=HTML" -d "disable_web_page_preview=true")
+    telegram_request sendMessage "${args[@]}"
 }
 
 format_status() {
     local jobs_json="$1"
-    python3 - "$jobs_json" <<'PY'
+    local elapsed="$2"
+    python3 - "$jobs_json" "$elapsed" <<'PY'
+import html
 import json
 import sys
 
 jobs = json.loads(sys.argv[1]).get("jobs", [])
+elapsed = max(0, int(sys.argv[2]))
 builds = [job for job in jobs if job.get("name", "").startswith("Build / ")]
 if not builds:
-    print("Chưa có build job nào được khởi chạy.")
+    print("0\nChưa có build job nào được khởi chạy.")
     raise SystemExit
 
+weights = {
+    "Checkout repository": 2,
+    "Resolve build variant": 1,
+    "Install build dependencies": 5,
+    "Install optional Telegram upload dependency": 1,
+    "Fetch latest compatible SUSFS patches": 3,
+    "Show runner CPU count": 1,
+    "Make build script executable": 1,
+    "Restore compiler cache": 2,
+    "Build kernel": 70,
+    "Build Image": 5,
+    "Compute release title": 1,
+    "Set release tag": 1,
+    "Extract boot image for direct download": 2,
+    "Compress build output for Telegram": 1,
+    "Upload build output as Artifacts": 2,
+    "Create GitHub Release and Upload Assets": 2,
+    "Get commit annotation/message": 1,
+    "Send to Telegram": 1,
+    "Upload failure details": 1,
+}
 progresses = []
 details = []
 for job in builds:
-    variant = job["name"].removeprefix("Build / ")
-    if job.get("status") == "completed":
+    variant = html.escape(job["name"].removeprefix("Build / "))
+    conclusion = job.get("conclusion") or ""
+    if job.get("status") == "completed" and conclusion in ("success", "failure", "cancelled", "skipped", "timed_out", "action_required"):
         progress = 100.0
-        state = job.get("conclusion") or "completed"
+        icons = {"success": "✅", "failure": "❌", "cancelled": "⏹️", "skipped": "⏭️", "timed_out": "⏱️"}
+        state = f"{icons.get(conclusion, '⚠️')} {html.escape(conclusion)}"
     else:
         steps = job.get("steps") or []
-        total = len(steps)
-        done = sum(step.get("status") == "completed" for step in steps)
-        active = next((step.get("name") for step in steps
-                       if step.get("status") == "in_progress"), None)
-        progress = 100.0 * (done + (0.5 if active else 0)) / total if total else 0.0
-        state = active or job.get("status", "queued")
+        total_weight = sum(weights.get(step.get("name"), 1) for step in steps)
+        done_weight = sum(
+            weights.get(step.get("name"), 1)
+            for step in steps
+            if step.get("status") == "completed"
+        )
+        active_step = next((step for step in steps
+                            if step.get("status") == "in_progress"), None)
+        active = active_step.get("name") if active_step else None
+        active_weight = weights.get(active, 1) if active else 0
+        progress = 100.0 * (done_weight + active_weight * 0.5) / total_weight if total_weight else 0.0
+        state = f"🏗️ {html.escape(active)}" if active else "⌛ Đang chờ runner"
+        started = active_step.get("started_at") if active_step else None
+        if active == "Build kernel" and started:
+            from datetime import datetime, timezone
+            start_time = datetime.fromisoformat(started.replace("Z", "+00:00"))
+            build_minutes = max(0, int((datetime.now(timezone.utc) - start_time).total_seconds() // 60))
+            state += f" <i>({build_minutes} phút)</i>"
     progresses.append(progress)
-    details.append(f"{variant}: {state}")
+    details.append(f"• <b>{variant}:</b> {state}")
 
 average = sum(progresses) / len(progresses)
-print(f"Tiến độ ước tính: {average:.0f}% ({sum(p == 100 for p in progresses)}/{len(builds)} biến thể xong)")
-print("\n".join(details))
+filled = round(average / 10)
+bar = "█" * filled + "░" * (10 - filled)
+elapsed_text = f"{elapsed // 3600:02d}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}"
+completed = sum(job.get("status") == "completed" for job in builds)
+print(f"{average:.0f}")
+print(
+    "<b>🚀 Kernel build đang chạy</b>\n"
+    f"<code>[{bar}] {average:.0f}%</code> · {completed}/{len(builds)} biến thể hoàn tất\n"
+    f"⏱ Thời gian: <code>{elapsed_text}</code>\n\n"
+    + "\n".join(details)
+    + "\n\n<i>Tiến độ ước tính theo các bước Actions; không phải phần trăm compiler.</i>"
+)
 PY
 }
 
+fetch_jobs() {
+    local response
+    if ! response="$(curl --fail --silent --show-error --max-time 30 \
+        --header "Authorization: Bearer $GITHUB_TOKEN" \
+        --header "Accept: application/vnd.github+json" \
+        "$RUN_API_URL")"; then
+        echo "::error::Could not read build status from the GitHub Actions API."
+        return 1
+    fi
+    printf '%s' "$response"
+}
+
 echo "::notice title=Telegram status bot::Listening for /status in the configured chat."
+jobs="$(fetch_jobs)"
+elapsed=$(( $(date +%s) - RUN_STARTED_EPOCH ))
+formatted_status="$(format_status "$jobs" "$elapsed")"
+status_text="${formatted_status#*$'\n'}"
+send_response="$(send_message "$status_text")"
+PROGRESS_MESSAGE_ID="$(jq -r '.result.message_id' <<< "$send_response")"
+LAST_PROGRESS_TEXT="$status_text"
+LAST_PROGRESS_UPDATE="$(date +%s)"
 
 while true; do
     updates="$(telegram_request getUpdates \
@@ -104,29 +173,33 @@ while true; do
         message_text="$(jq -r '.text // empty' <<< "$payload")"
 
         if [[ "$message_text" =~ ^/status(@[A-Za-z0-9_]+)?([[:space:]]|$) ]]; then
-            jobs="$(curl --fail --silent --show-error --max-time 30 \
-                --header "Authorization: Bearer $GITHUB_TOKEN" \
-                --header "Accept: application/vnd.github+json" \
-                "$RUN_API_URL")" || {
-                echo "::error::Could not read build status from the GitHub Actions API."
-                exit 1
-            }
-            summary="$(format_status "$jobs")"
-            send_message "Kernel build status
-Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-$summary"
+            jobs="$(fetch_jobs)"
+            elapsed=$(( $(date +%s) - RUN_STARTED_EPOCH ))
+            formatted_status="$(format_status "$jobs" "$elapsed")"
+            summary="${formatted_status#*$'\n'}"
+            send_message "<a href=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\">🔗 Mở build log</a>
+$summary" >/dev/null
         elif [[ "$message_text" =~ ^/help(@[A-Za-z0-9_]+)?([[:space:]]|$) ]]; then
-            send_message "Available command: /status — show variant status and estimated progress for the active build."
+            send_message "Lệnh Telegram: <code>/status</code> — xem thanh tiến trình và trạng thái từng biến thể." >/dev/null
         fi
     done < <(jq -c '.result[]?' <<< "$updates")
 
-    jobs="$(curl --fail --silent --show-error --max-time 30 \
-        --header "Authorization: Bearer $GITHUB_TOKEN" \
-        --header "Accept: application/vnd.github+json" \
-        "$RUN_API_URL")" || {
-        echo "::error::Could not read build status from the GitHub Actions API."
-        exit 1
-    }
+    jobs="$(fetch_jobs)"
+    elapsed=$(( $(date +%s) - RUN_STARTED_EPOCH ))
+    formatted_status="$(format_status "$jobs" "$elapsed")"
+    status_text="${formatted_status#*$'\n'}"
+    now="$(date +%s)"
+    if [[ "$status_text" != "$LAST_PROGRESS_TEXT" ]] || (( now - LAST_PROGRESS_UPDATE >= 60 )); then
+        telegram_request editMessageText \
+            -d "chat_id=$CHAT_ID" \
+            -d "message_id=$PROGRESS_MESSAGE_ID" \
+            --data-urlencode "text=$status_text" \
+            -d "parse_mode=HTML" \
+            -d "disable_web_page_preview=true" >/dev/null
+        LAST_PROGRESS_TEXT="$status_text"
+        LAST_PROGRESS_UPDATE="$now"
+    fi
+
     all_builds_done="$(jq -r '[.jobs[] | select(.name | startswith("Build / "))] as $builds | (($builds | length) > 0 and all($builds[]; .status == "completed"))' <<< "$jobs")"
     if [[ "$all_builds_done" == "true" ]]; then
         echo "::notice title=Telegram status bot::All build jobs completed; status polling stopped."
