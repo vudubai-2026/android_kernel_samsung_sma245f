@@ -33,6 +33,9 @@ COMMIT_MESSAGE = os.environ.get("COMMIT_MESSAGE")
 RUN_URL = os.environ.get("RUN_URL")
 TITLE = os.environ.get("TITLE")
 VERSION = os.environ.get("VERSION")
+KERNEL_NAME = os.environ.get("KERNEL_NAME")
+BUILD_DURATION = os.environ.get("BUILD_DURATION")
+BUILD_SPEED = os.environ.get("BUILD_SPEED")
 
 MSG_TEMPLATE = """
 **{title}**
@@ -147,6 +150,34 @@ def get_plain_text(limit):
     return "\n\n".join(p for p in (header, body, footer) if p)[:limit]
 
 
+def get_release_text(files, limit=4096):
+    """Build a compact Telegram summary with links instead of requiring a large upload."""
+    lines = []
+    kernel_name = KERNEL_NAME or TITLE
+    if kernel_name:
+        lines.append(f"Kernel: {kernel_name}")
+    if VERSION:
+        lines.append(f"Version: {VERSION}")
+    lines.extend(f"File: {os.path.basename(path)}" for path in files)
+    if BUILD_DURATION:
+        lines.append(f"Build time: {BUILD_DURATION}")
+    if BUILD_SPEED:
+        lines.append(f"Build speed: {BUILD_SPEED}")
+    if COMMIT_URL:
+        lines.append(f"Download: {COMMIT_URL}")
+    if RUN_URL:
+        lines.append(f"Build log: {RUN_URL}")
+
+    text = "\n".join(lines)
+    commit_message = strip_gpg_signature(COMMIT_MESSAGE or "")
+    available = limit - len(text) - len("\nCommit: ")
+    if commit_message and available > 0:
+        if len(commit_message) > available:
+            commit_message = commit_message[:max(0, available - 3)].rstrip() + "..."
+        text += f"\nCommit: {commit_message}"
+    return text
+
+
 def check_environ():
     global CHAT_ID, MESSAGE_THREAD_ID, COMMIT_MESSAGE, RUN_URL, TITLE, VERSION
     if BOT_TOKEN is None:
@@ -215,7 +246,7 @@ async def send_via_telethon(files):
         auto_reconnect=True,
     ).start(bot_token=BOT_TOKEN) as bot:
         caption = [""] * len(files)
-        caption[-1] = get_caption()
+        caption[-1] = get_release_text(files, 1024)
 
         print("[+] Caption: ")
         print("---")
@@ -228,7 +259,7 @@ async def send_via_telethon(files):
             file=files,
             caption=caption,
             reply_to=MESSAGE_THREAD_ID,
-            parse_mode="markdown"
+            parse_mode=None
         )
         print("[+] Done!")
 
@@ -238,23 +269,26 @@ def send_via_bot_api(files):
     print("[+] Using Telegram Bot API (BOT_TOKEN only method)")
     
     api_url = f"https://api.telegram.org/bot{BOT_TOKEN}"
-    caption = get_plain_text(1024)  # Bot API caption limit
 
     for file_path in files:
         if not os.path.exists(file_path):
-            print(f"[-] File not found: {file_path}")
-            continue
+            raise FileNotFoundError(f"File not found: {file_path}")
         
         file_size = os.path.getsize(file_path)
         file_name = os.path.basename(file_path)
         
         print(f"[+] Uploading: {file_name} ({file_size / (1024*1024):.2f} MB)")
+        if file_size > BOT_API_MAX_UPLOAD:
+            print("[-] File exceeds the Telegram Bot API upload limit; sending release details.")
+            send_link_via_bot_api(files)
+            print("::warning title=Telegram::File is too large for Bot API; sent release details and download link.")
+            return
         
         with open(file_path, 'rb') as f:
             files_dict = {'document': f}
             data = {
                 'chat_id': CHAT_ID,
-                'caption': caption,
+                'caption': get_release_text([file_path], 1024),
             }
 
             if MESSAGE_THREAD_ID is not None:
@@ -267,8 +301,14 @@ def send_via_bot_api(files):
                 timeout=300
             )
             
-            if response.status_code == 200:
+            result = response.json()
+            if response.ok and result.get("ok"):
                 print(f"[+] Successfully uploaded: {file_name}")
+            elif response.status_code == 413:
+                print("[-] Telegram rejected the upload size; sending release details.")
+                send_link_via_bot_api(files)
+                print("::warning title=Telegram::Telegram rejected the file size; sent release details and download link.")
+                return
             else:
                 print(f"[-] Failed to upload {file_name}: {response.text}")
                 exit(1)
@@ -276,13 +316,13 @@ def send_via_bot_api(files):
     print("[+] Done!")
 
 
-def send_link_via_bot_api():
+def send_link_via_bot_api(files):
     """Last resort: post the release text + link (no file) via the Bot API."""
     print("[+] Posting release link via Telegram Bot API (no file attached)")
 
     data = {
         'chat_id': CHAT_ID,
-        'text': get_plain_text(4096),  # Bot API message limit
+        'text': get_release_text(files, 4096),
         'disable_web_page_preview': True,
     }
     if MESSAGE_THREAD_ID is not None:
@@ -318,7 +358,7 @@ def send_with_retries(files):
     if existing and all(os.path.getsize(f) <= BOT_API_MAX_UPLOAD for f in existing):
         send_via_bot_api(existing)
     else:
-        send_link_via_bot_api()
+        send_link_via_bot_api(existing)
         # Visible on the workflow run summary without failing the job:
         # the release is published and the channel got the link.
         print("::warning title=Telegram::File could not be uploaded via Telethon; "

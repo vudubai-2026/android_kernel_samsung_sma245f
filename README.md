@@ -180,7 +180,7 @@ The repo ships `.github/workflows/build.yml`, which can build `stock`, `ksu`, `k
 3. Pushing a tag keeps the legacy tagged build behavior and builds `ksu`.
 4. It installs deps, runs `build.sh` + `scripts/repack`, uploads each `.tar` as a build artifact (kept for 14 days), and creates a GitHub Release.
 
-Telegram release notifications use the `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` repository secrets. `TELEGRAM_MESSAGE_THREAD_ID` is optional. `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` enable Telethon uploads; the Bot API is used when they are omitted. If the bot secrets are not configured, Telegram publishing is skipped. Discord notifications are for local builds only, via a `.discord_webhook` file.
+Telegram release notifications use the `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` repository secrets. `TELEGRAM_MESSAGE_THREAD_ID` is optional. `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` enable Telethon uploads; the Bot API is used when they are omitted. Large files that exceed Bot API limits are announced with the kernel name, filename, release link, build duration, and parallel build speed instead of failing the job. The workflow caches compiler outputs per variant to speed up repeat builds. If the bot secrets are not configured, Telegram publishing is skipped. Discord notifications are for local builds only, via a `.discord_webhook` file.
 
 </details>
 

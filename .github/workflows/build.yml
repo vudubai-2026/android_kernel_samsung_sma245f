@@ -133,8 +133,18 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm make python3 rsync unzip wget zip zstd
-          pip3 install telethon
+          sudo apt-get install -y bc bison build-essential ccache ca-certificates clang curl flex gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git libelf-dev libssl-dev lld llvm make python3 python3-requests rsync unzip wget zip zstd
+
+      - name: Install optional Telegram upload dependency
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          if [[ -n "$TELEGRAM_API_ID" && -n "$TELEGRAM_API_HASH" ]]; then
+            pip3 install telethon
+          else
+            echo "Telethon credentials not configured; large files will be announced with release links."
+          fi
 
       - name: Fetch latest compatible SUSFS patches
         if: ${{ matrix.variant == 'ksu' || matrix.variant == 'ksun' || matrix.variant == 'bakasu' }}
@@ -163,6 +173,15 @@ jobs:
           chmod +x ./build.sh
           chmod +x ./scripts/repack
 
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ runner.os }}-ccache-${{ matrix.variant }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-${{ matrix.variant }}-${{ github.ref_name }}-
+            ${{ runner.os }}-ccache-${{ matrix.variant }}-
+
       - name: Build kernel
         env:
           OUT_DIR: ${{ github.workspace }}/out
@@ -176,10 +195,28 @@ jobs:
           HOSTLD: ld.lld
           AR: llvm-ar
           NM: llvm-nm
+          CC: ccache clang
+          ADDITIONAL_HOST_TOOLS: ccache
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_COMPILERCHECK: content
+          CCACHE_COMPRESS: "true"
         run: |
           JOBS=$(nproc)
+          ccache --max-size=2G
           echo "Using $JOBS parallel jobs for $RELEASE_TITLE"
+          BUILD_START_EPOCH=$(date +%s)
           MAKEFLAGS="-j$JOBS" ./build.sh $BUILD_FLAG "-j $JOBS"
+          BUILD_END_EPOCH=$(date +%s)
+          BUILD_ELAPSED=$((BUILD_END_EPOCH - BUILD_START_EPOCH))
+          BUILD_HOURS=$((BUILD_ELAPSED / 3600))
+          BUILD_MINUTES=$(((BUILD_ELAPSED % 3600) / 60))
+          BUILD_SECONDS=$((BUILD_ELAPSED % 60))
+          printf -v BUILD_DURATION "%02d:%02d:%02d" "$BUILD_HOURS" "$BUILD_MINUTES" "$BUILD_SECONDS"
+          echo "BUILD_DURATION=$BUILD_DURATION" >> "$GITHUB_ENV"
+          echo "BUILD_SPEED=$JOBS parallel jobs; ccache enabled" >> "$GITHUB_ENV"
+          echo "Build duration: $BUILD_DURATION; parallel jobs: $JOBS"
+          ccache --show-stats
 
       - name: Build Image
         env:
@@ -274,4 +311,7 @@ jobs:
           COMMIT_MESSAGE: ${{ steps.commit_message.outputs.message }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TITLE: ${{ env.RELEASE_TITLE }} Build
+          KERNEL_NAME: ${{ env.RELEASE_NAME }}
+          BUILD_DURATION: ${{ env.BUILD_DURATION }}
+          BUILD_SPEED: ${{ env.BUILD_SPEED }}
           VERSION: ${{ env.RELEASE_TAG }}
