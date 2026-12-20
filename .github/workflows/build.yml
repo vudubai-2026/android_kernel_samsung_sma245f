@@ -6,26 +6,54 @@ name: Build and Release Kernel Image
 #   ksun   -> ksun
 #   ksunlkm -> ksunlkm (stock optimized kernel + KernelSU Next as an LKM)
 
-env:
-  VARIANT: ksu
-
 on:
   push:
     tags:
       - "**"
   workflow_dispatch:
+    inputs:
+      variant:
+        description: "KernelSU variant to build"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - stock
+          - ksu
+          - ksun
+          - ksunlkm
+          - bakasu
+  schedule:
+    # Runs approximately every five days. GitHub cron cannot express an exact
+    # 120-hour interval, so this is the fixed-day approximation.
+    - cron: "0 0 */5 * *"
 
 permissions:
   contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref_name }}
-  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref_name }}-${{ matrix.variant }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: stock
+            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'stock')) }}
+          - variant: ksu
+            enabled: ${{ github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'ksu')) }}
+          - variant: ksun
+            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'ksun')) }}
+          - variant: ksunlkm
+            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'ksunlkm')) }}
+          - variant: bakasu
+            enabled: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.variant == 'all' || inputs.variant == 'bakasu')) }}
+    if: ${{ matrix.enabled }}
 
     steps:
       - name: Checkout repository
@@ -34,6 +62,8 @@ jobs:
           fetch-depth: 0
 
       - name: Resolve build variant
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           SHORT_SHA=${GITHUB_SHA::7}
           case "$VARIANT" in
@@ -131,6 +161,15 @@ jobs:
             echo "RELEASE_NAME=$LEGACY_LABEL $REL_KERNEL SUSFS $REL_SUSFS A155FXXS7CYG1 A155FXXS7CYG4" >> "$GITHUB_ENV"
           fi
 
+      - name: Set release tag
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "RELEASE_TAG=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            SHORT_SHA=${GITHUB_SHA::7}
+            echo "RELEASE_TAG=${VARIANT}-${SHORT_SHA}-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+          fi
+
       - name: Upload build output as Artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -142,9 +181,9 @@ jobs:
           retention-days: 14
 
       - name: Create GitHub Release and Upload Assets
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             release/*.tar
           name: ${{ env.RELEASE_NAME }}
@@ -154,13 +193,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Get commit annotation/message
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         id: commit_message
         run: |
-          TAG_NAME=${GITHUB_REF#refs/tags/}
-          # Try to read annotated tag contents (works for annotated tags)
-          COMMIT_MESSAGE=$(git for-each-ref --format='%(contents)' refs/tags/"$TAG_NAME" 2>/dev/null || true)
-          # If empty, fallback to the commit message of HEAD (covers lightweight tags)
+          COMMIT_MESSAGE=""
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG_NAME=${GITHUB_REF#refs/tags/}
+            COMMIT_MESSAGE=$(git for-each-ref --format='%(contents)' refs/tags/"$TAG_NAME" 2>/dev/null || true)
+          fi
+          # If empty, fallback to the commit message of HEAD.
           if [ -z "$COMMIT_MESSAGE" ]; then
             COMMIT_MESSAGE=$(git log -1 --pretty=%B)
           fi
@@ -171,8 +211,11 @@ jobs:
           echo "message=$COMMIT_MESSAGE" >> "$GITHUB_OUTPUT"
 
       - name: Send to Telegram
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
         run: |
+          if [[ -z "$BOT_TOKEN" || -z "$CHAT_ID" ]]; then
+            echo "Telegram secrets are not configured; skipping notification."
+            exit 0
+          fi
           # Decode the escaped message from GITHUB_OUTPUT before passing to Python
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE//'%25'/'%'}"
           COMMIT_MESSAGE_DECODED="${COMMIT_MESSAGE_DECODED//'%0A'/$'\n'}"
@@ -186,8 +229,8 @@ jobs:
           MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
           API_ID: ${{ secrets.TELEGRAM_API_ID }}
           API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.RELEASE_TAG }}
           COMMIT_MESSAGE: ${{ steps.commit_message.outputs.message }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TITLE: ${{ env.RELEASE_TITLE }} Build
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ env.RELEASE_TAG }}

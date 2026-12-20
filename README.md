@@ -173,13 +173,14 @@ Follow the **[📋 Installation Instructions](#-installation-instructions)** abo
 <details>
 <summary>☁️ Building in the cloud instead (GitHub Actions)</summary>
 
-Every branch ships the same workflow, `.github/workflows/build.yml`. The `VARIANT` value at the top of the file (`stock` on `main`, `ksu`, `ksun`, `ksunlkm` or `resukisu`) decides what it builds, so it does everything above on GitHub's runners with no local toolchain needed:
+The repo ships `.github/workflows/build.yml`, which can build `stock`, `ksu`, `ksun`, `ksunlkm` and `bakasu` on GitHub runners:
 
-1. Fork the repo (on the branch you want).
-2. Push a tag, or trigger it manually via **Actions → Run workflow** (`workflow_dispatch`).
-3. It installs deps, runs `build.sh` + `scripts/repack`, uploads the `.tar` as a build artifact (kept for 14 days), and creates a GitHub Release automatically on tagged pushes.
+1. Scheduled runs start approximately every five days and build all variants against the newest upstream branches/tags.
+2. **Actions → Run workflow** lets you choose all variants or one variant.
+3. Pushing a tag keeps the legacy tagged build behavior and builds `ksu`.
+4. It installs deps, runs `build.sh` + `scripts/repack`, uploads each `.tar` as a build artifact (kept for 14 days), and creates a GitHub Release.
 
-Telegram release notifications need the `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` secrets (`TELEGRAM_MESSAGE_THREAD_ID` is optional). Without them the final Telegram step fails, but the Release has already been created by then. Discord notifications are for local builds only, via a `.discord_webhook` file.
+Telegram release notifications use the `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` repository secrets. `TELEGRAM_MESSAGE_THREAD_ID` is optional. `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` enable Telethon uploads; the Bot API is used when they are omitted. If the bot secrets are not configured, Telegram publishing is skipped. Discord notifications are for local builds only, via a `.discord_webhook` file.
 
 </details>
 
