@@ -7,11 +7,16 @@ if [[ -z "${BOT_TOKEN:-}" || -z "${CHAT_ID:-}" ]]; then
 fi
 
 API_URL="https://api.telegram.org/bot${BOT_TOKEN}"
-RUN_API_URL="${GITHUB_API_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100"
-RUN_METADATA="$(curl --fail --silent --show-error --max-time 30 \
+REPOSITORY_API_URL="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"
+RUN_API_URL="${REPOSITORY_API_URL}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100"
+RUN_METADATA_URL="${REPOSITORY_API_URL}/actions/runs/${GITHUB_RUN_ID}"
+if ! RUN_METADATA="$(curl --fail --silent --show-error --max-time 30 \
     --header "Authorization: Bearer $GITHUB_TOKEN" \
     --header "Accept: application/vnd.github+json" \
-    "${GITHUB_API_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+    "$RUN_METADATA_URL")"; then
+    echo "::error::Could not read build run metadata from the GitHub Actions API."
+    exit 1
+fi
 RUN_STARTED_AT="$(jq -r '.run_started_at // .created_at' <<< "$RUN_METADATA")"
 RUN_STARTED_EPOCH="$(date -u -d "$RUN_STARTED_AT" +%s)"
 OFFSET=0
