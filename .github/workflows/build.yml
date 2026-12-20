@@ -69,6 +69,8 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    env:
+      VARIANT: ${{ matrix.variant }}
     concurrency:
       group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref_name }}-${{ matrix.variant }}
       cancel-in-progress: true
@@ -84,8 +86,6 @@ jobs:
           fetch-depth: 0
 
       - name: Resolve build variant
-        env:
-          VARIANT: ${{ matrix.variant }}
         run: |
           SHORT_SHA=${GITHUB_SHA::7}
           case "$VARIANT" in
