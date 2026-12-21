@@ -25,9 +25,9 @@ on:
           - ksunlkm
           - bakasu
   schedule:
-    # Runs approximately every five days. GitHub cron cannot express an exact
-    # 120-hour interval, so this is the fixed-day approximation.
-    - cron: "0 0 */5 * *"
+    # Lightweight upstream checks every 6 hours. No variant is built unless
+    # one of the tracked manager or SUSFS revisions has changed.
+    - cron: "17 */6 * * *"
 
 permissions:
   contents: write
@@ -37,7 +37,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       variants: ${{ steps.set-matrix.outputs.variants }}
+      current-state: ${{ steps.set-matrix.outputs.current-state }}
     steps:
+      - name: Checkout automation state
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
       - name: Select variants
         id: set-matrix
         env:
@@ -47,9 +53,67 @@ jobs:
           case "$EVENT_NAME" in
             push)
               variants='["ksu"]'
+              echo "current-state={}" >> "$GITHUB_OUTPUT"
               ;;
             schedule)
-              variants='["stock","ksu","ksun","ksunlkm","bakasu"]'
+              STATE_FILE=".github/upstream-state.json"
+              if [[ -f "$STATE_FILE" ]]; then
+                PREVIOUS_STATE=$(cat "$STATE_FILE")
+              else
+                PREVIOUS_STATE='{}'
+              fi
+
+              get_commit() {
+                local repository="$1"
+                local ref="$2"
+                git ls-remote "https://github.com/$repository.git" "refs/heads/$ref" 2>/dev/null |
+                  awk 'NR == 1 { print $1 }'
+              }
+
+              KSU_COMMIT=$(get_commit tiann/KernelSU main)
+              KSUN_COMMIT=$(get_commit KernelSU-Next/KernelSU-Next dev)
+              BAKASU_COMMIT=$(get_commit Baka-SU/BakaSU main)
+              SUSFS_COMMIT=$(
+                git ls-remote https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/gki-android12-5.10 2>/dev/null |
+                  awk 'NR == 1 { print $1 }'
+              )
+
+              if [[ -z "$KSU_COMMIT" || -z "$KSUN_COMMIT" || -z "$BAKASU_COMMIT" || -z "$SUSFS_COMMIT" ]]; then
+                echo "::error::Could not resolve one or more upstream revisions."
+                exit 1
+              fi
+
+              CURRENT_STATE=$(jq -cn \
+                --arg ksu "$KSU_COMMIT" \
+                --arg ksun "$KSUN_COMMIT" \
+                --arg bakasu "$BAKASU_COMMIT" \
+                --arg susfs "$SUSFS_COMMIT" \
+                '{ksu:$ksu,ksun:$ksun,bakasu:$bakasu,susfs:$susfs}')
+              CHANGED='[]'
+              add_variant() {
+                CHANGED=$(jq -cn --argjson list "$CHANGED" --arg variant "$1" '$list + [$variant]')
+              }
+              [[ $(jq -r '.ksu // ""' <<< "$PREVIOUS_STATE") != "$KSU_COMMIT" ]] && add_variant ksu
+              [[ $(jq -r '.ksun // ""' <<< "$PREVIOUS_STATE") != "$KSUN_COMMIT" ]] && add_variant ksun
+              [[ $(jq -r '.ksun // ""' <<< "$PREVIOUS_STATE") != "$KSUN_COMMIT" ]] && add_variant ksunlkm
+              [[ $(jq -r '.bakasu // ""' <<< "$PREVIOUS_STATE") != "$BAKASU_COMMIT" ]] && add_variant bakasu
+
+              SUSFS_PREVIOUS=$(jq -r '.susfs // ""' <<< "$PREVIOUS_STATE")
+              if [[ "$SUSFS_PREVIOUS" != "$SUSFS_COMMIT" ]]; then
+                for variant in ksu ksun bakasu; do
+                  if ! jq -e --arg variant "$variant" 'index($variant) != null' <<< "$CHANGED" >/dev/null; then
+                    add_variant "$variant"
+                  fi
+                done
+              fi
+
+              variants="$CHANGED"
+              if [[ "$variants" == "[]" ]]; then
+                echo "No upstream manager or SUSFS revision changed; no kernel build is needed."
+              else
+                echo "Changed upstream variants: $variants"
+              fi
+              echo "current-state=$CURRENT_STATE" >> "$GITHUB_OUTPUT"
               ;;
             workflow_dispatch)
               case "$INPUT_VARIANT" in
@@ -57,6 +121,7 @@ jobs:
                 stock|ksu|ksun|ksunlkm|bakasu) variants="[\"$INPUT_VARIANT\"]" ;;
                 *) echo "::error::Unknown variant '$INPUT_VARIANT'"; exit 1 ;;
               esac
+              echo "current-state={}" >> "$GITHUB_OUTPUT"
               ;;
             *)
               echo "::error::Unsupported event '$EVENT_NAME'"
@@ -68,6 +133,7 @@ jobs:
   build:
     name: Build / ${{ matrix.variant }}
     needs: prepare
+    if: ${{ needs.prepare.outputs.variants != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -400,9 +466,40 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  record-upstream-state:
+    name: Record successful upstream revisions
+    needs: [prepare, build]
+    if: ${{ github.event_name == 'schedule' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Save upstream revision state
+        env:
+          CURRENT_STATE: ${{ needs.prepare.outputs.current-state }}
+        run: |
+          mkdir -p .github
+          jq -n --argjson state "$CURRENT_STATE" '$state' > .github/upstream-state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/upstream-state.json
+          if git diff --cached --quiet; then
+            echo "Upstream state is already current."
+            exit 0
+          fi
+          git commit -m "chore(ci): record upstream revisions [skip ci]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "Saved upstream manager/SUSFS revisions after successful builds."
+
   telegram-status:
     name: Telegram / build status commands
     needs: prepare
+    if: ${{ needs.prepare.outputs.variants != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     continue-on-error: true

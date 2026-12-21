@@ -154,10 +154,13 @@ LAST_PROGRESS_TEXT="$status_text"
 LAST_PROGRESS_UPDATE="$(date +%s)"
 
 while true; do
-    updates="$(telegram_request getUpdates \
+    if ! updates="$(telegram_request getUpdates \
         -d "offset=$OFFSET" \
-        -d "timeout=20" \
-        --data-urlencode 'allowed_updates=["message","channel_post"]')"
+        -d "timeout=5" \
+        --data-urlencode 'allowed_updates=["message","channel_post"]')"; then
+        echo "::warning title=Telegram polling::getUpdates temporarily unavailable; retrying heartbeat loop."
+        sleep 5
+    fi
 
     while IFS= read -r update; do
         [[ -n "$update" ]] || continue
@@ -189,15 +192,18 @@ $summary" >/dev/null
     formatted_status="$(format_status "$jobs" "$elapsed")"
     status_text="${formatted_status#*$'\n'}"
     now="$(date +%s)"
-    if [[ "$status_text" != "$LAST_PROGRESS_TEXT" ]] || (( now - LAST_PROGRESS_UPDATE >= 60 )); then
-        telegram_request editMessageText \
+    if [[ "$status_text" != "$LAST_PROGRESS_TEXT" ]] || (( now - LAST_PROGRESS_UPDATE >= 10 )); then
+        if ! telegram_request editMessageText \
             -d "chat_id=$CHAT_ID" \
             -d "message_id=$PROGRESS_MESSAGE_ID" \
             --data-urlencode "text=$status_text" \
             -d "parse_mode=HTML" \
-            -d "disable_web_page_preview=true" >/dev/null
-        LAST_PROGRESS_TEXT="$status_text"
-        LAST_PROGRESS_UPDATE="$now"
+            -d "disable_web_page_preview=true" >/dev/null; then
+            echo "::warning title=Telegram progress::Could not edit progress; retrying on the next heartbeat."
+        else
+            LAST_PROGRESS_TEXT="$status_text"
+            LAST_PROGRESS_UPDATE="$now"
+        fi
     fi
 
     all_builds_done="$(jq -r '[.jobs[] | select(.name | startswith("Build / "))] as $builds | (($builds | length) > 0 and all($builds[]; .status == "completed"))' <<< "$jobs")"
